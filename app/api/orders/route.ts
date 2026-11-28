@@ -2,12 +2,21 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentAdmin, getCurrentCustomer } from "@/lib/auth";
 import { getClientIp, checkOrderRateLimit } from "@/lib/rateLimit";
+import { runIdempotent } from "@/lib/idempotency";
 import {
   sanitizeText,
   sanitizeEmail,
   sanitizePhone,
   sanitizeNumber,
 } from "@/lib/security";
+
+class OrderValidationError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
 
 export async function GET(request: Request) {
   try {
@@ -91,6 +100,7 @@ export async function POST(request: Request) {
       notes,
       items,
       redeemPoints,
+      idempotencyKey: bodyIdempotencyKey,
     } = body;
 
     // 2. Strict Input Sanitization (Defense against Stored XSS)
@@ -127,233 +137,238 @@ export async function POST(request: Request) {
     // Identify customer session if logged in
     const customer = await getCurrentCustomer();
 
-    // Generate Invoice Number (Cryptographically random suffix)
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-    const invoiceNumber = `INV-${dateStr}-${randomSuffix}`;
+    // Build idempotency key: prefer explicit client key/header, fallback to deterministic payload fingerprint
+    const headerKey = request.headers.get("idempotency-key");
+    const rawIdempotencyKey = sanitizeText(headerKey || bodyIdempotencyKey || "", 120);
+    const fallbackFingerprint = `fp:${customer?.id ?? cleanPhone}:${cleanPaymentMethod}:${JSON.stringify(items)}`;
+    const idempotencyKey = rawIdempotencyKey
+      ? `key:${customer?.id ?? ip}:${rawIdempotencyKey}`
+      : fallbackFingerprint;
+    const ttlMs = rawIdempotencyKey ? 5 * 60 * 1000 : 15 * 1000;
 
-    // Verify stock & calculate totals
-    let totalAmount = 0;
-    const orderItemsData: Array<{
-      productId: number;
-      variantId: number | null;
-      selectedSize: string | null;
-      quantity: number;
-      price: number;
-      subtotal: number;
-    }> = [];
+    const result = await runIdempotent<unknown>(idempotencyKey, ttlMs, async () => {
+      try {
+        const order = await prisma.$transaction(async (tx) => {
+          // Generate Invoice Number
+          const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+          const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+          const invoiceNumber = `INV-${dateStr}-${randomSuffix}`;
 
-    for (const item of items) {
-      const productId = parseInt(item.productId, 10);
-      // Strictly enforce quantity between 1 and 50 to prevent integer overflow / abuse
-      const quantity = Math.min(50, Math.max(1, parseInt(item.quantity, 10) || 1));
+          let totalAmount = 0;
+          const orderItemsData: Array<{
+            productId: number;
+            variantId: number | null;
+            selectedSize: string | null;
+            quantity: number;
+            price: number;
+            subtotal: number;
+          }> = [];
 
-      if (isNaN(productId)) {
-        return NextResponse.json({ error: "ID produk tidak valid" }, { status: 400 });
-      }
+          for (const item of items) {
+            const productId = parseInt(item.productId, 10);
+            const quantity = Math.min(50, Math.max(1, parseInt(item.quantity, 10) || 1));
 
-      const product = await prisma.product.findUnique({
-        where: { id: productId },
-        include: { variants: true },
-      });
+            if (isNaN(productId)) {
+              throw new OrderValidationError("ID produk tidak valid", 400);
+            }
 
-      if (!product) {
-        return NextResponse.json(
-          { error: `Produk ID #${item.productId} tidak ditemukan` },
-          { status: 404 }
-        );
-      }
+            const product = await tx.product.findUnique({
+              where: { id: productId },
+              include: { variants: true },
+            });
 
-      let unitPrice = Number(product.price);
-      let selectedSize: string | null = null;
-      let variantId: number | null = null;
+            if (!product) {
+              throw new OrderValidationError(`Produk ID #${item.productId} tidak ditemukan`, 404);
+            }
 
-      if (product.hasVariants && item.variantId) {
-        const vId = parseInt(item.variantId, 10);
-        const variant = product.variants.find(
-          (v: { id: number; size: string; stock: number; price: unknown }) => v.id === vId
-        );
-        if (!variant) {
-          return NextResponse.json(
-            { error: `Varian ukuran tidak ditemukan untuk produk ${product.name}` },
-            { status: 400 }
-          );
-        }
+            let unitPrice = Number(product.price);
+            let selectedSize: string | null = null;
+            let variantId: number | null = null;
 
-        if (variant.stock < quantity) {
-          return NextResponse.json(
-            {
-              error: `Stok untuk ukuran ${variant.size} produk ${product.name} tidak mencukupi (tersisa: ${variant.stock})`,
+            if (product.hasVariants && item.variantId) {
+              const vId = parseInt(item.variantId, 10);
+              const variant = product.variants.find(
+                (v: { id: number; size: string; stock: number; price: unknown }) => v.id === vId
+              );
+              if (!variant) {
+                throw new OrderValidationError(
+                  `Varian ukuran tidak ditemukan untuk produk ${product.name}`,
+                  400
+                );
+              }
+
+              if (variant.stock < quantity) {
+                throw new OrderValidationError(
+                  `Stok untuk ukuran ${variant.size} produk ${product.name} tidak mencukupi (tersisa: ${variant.stock})`,
+                  400
+                );
+              }
+
+              unitPrice = Number(variant.price);
+              selectedSize = variant.size;
+              variantId = variant.id;
+
+              await tx.productVariant.update({
+                where: { id: variant.id },
+                data: { stock: { decrement: quantity } },
+              });
+
+              await tx.product.update({
+                where: { id: product.id },
+                data: { stock: { decrement: quantity } },
+              });
+            } else {
+              if (product.stock < quantity) {
+                throw new OrderValidationError(
+                  `Stok produk ${product.name} tidak mencukupi (tersisa: ${product.stock})`,
+                  400
+                );
+              }
+
+              await tx.product.update({
+                where: { id: product.id },
+                data: { stock: { decrement: quantity } },
+              });
+            }
+
+            const subtotal = unitPrice * quantity;
+            totalAmount += subtotal;
+
+            orderItemsData.push({
+              productId: product.id,
+              variantId,
+              selectedSize,
+              quantity,
+              price: unitPrice,
+              subtotal,
+            });
+          }
+
+          // Process Loyalty Points & Discounts
+          let discountAmount = 0;
+          let pointsRedeemed = 0;
+          const cleanPhoneDigits = cleanPhone.replace(/[^0-9]/g, "");
+
+          const loyaltyMember = await tx.customerLoyalty.findFirst({
+            where: {
+              OR: [{ phone: cleanPhoneDigits }, { phone: cleanPhone }],
             },
-            { status: 400 }
-          );
-        }
+          });
 
-        unitPrice = Number(variant.price);
-        selectedSize = variant.size;
-        variantId = variant.id;
+          const parsedRedeemPoints = sanitizeNumber(redeemPoints, 0, 1000000, 0);
 
-        // Deduct variant stock
-        await prisma.productVariant.update({
-          where: { id: variant.id },
-          data: { stock: { decrement: quantity } },
-        });
+          if (parsedRedeemPoints > 0 && loyaltyMember && loyaltyMember.points > 0) {
+            const maxAllowedDiscount = Math.floor(totalAmount * 0.5);
+            const requestedDiscount = Math.min(parsedRedeemPoints * 100, loyaltyMember.points * 100);
+            discountAmount = Math.min(requestedDiscount, maxAllowedDiscount);
+            pointsRedeemed = Math.floor(discountAmount / 100);
 
-        // Deduct product total stock
-        await prisma.product.update({
-          where: { id: product.id },
-          data: { stock: { decrement: quantity } },
-        });
-      } else {
-        // Product without variants
-        if (product.stock < quantity) {
-          return NextResponse.json(
-            {
-              error: `Stok produk ${product.name} tidak mencukupi (tersisa: ${product.stock})`,
+            if (pointsRedeemed > 0) {
+              await tx.customerLoyalty.update({
+                where: { id: loyaltyMember.id },
+                data: {
+                  points: { decrement: pointsRedeemed },
+                  history: {
+                    create: {
+                      points: -pointsRedeemed,
+                      type: "REDEEM",
+                      description: `Tukar ${pointsRedeemed} poin diskon pada pesanan ${invoiceNumber}`,
+                    },
+                  },
+                },
+              });
+            }
+          }
+
+          const finalTotalAmount = Math.max(0, totalAmount - discountAmount);
+          const pointsEarned = Math.floor(finalTotalAmount / 1000);
+
+          if (pointsEarned > 0) {
+            if (loyaltyMember) {
+              const newTotalSpent = Number(loyaltyMember.totalSpent) + finalTotalAmount;
+              let newTier = loyaltyMember.tier;
+              if (newTotalSpent >= 1500000) newTier = "PLATINUM";
+              else if (newTotalSpent >= 500000) newTier = "GOLD";
+
+              await tx.customerLoyalty.update({
+                where: { id: loyaltyMember.id },
+                data: {
+                  points: { increment: pointsEarned },
+                  totalSpent: newTotalSpent,
+                  tier: newTier,
+                  name: cleanName,
+                  history: {
+                    create: {
+                      points: pointsEarned,
+                      type: "EARN",
+                      description: `Poin dari transaksi pesanan ${invoiceNumber}`,
+                    },
+                  },
+                },
+              });
+            } else {
+              await tx.customerLoyalty.create({
+                data: {
+                  phone: cleanPhoneDigits,
+                  name: cleanName,
+                  email: cleanEmail,
+                  points: pointsEarned,
+                  tier: "SILVER",
+                  totalSpent: finalTotalAmount,
+                  history: {
+                    create: {
+                      points: pointsEarned,
+                      type: "EARN",
+                      description: `Poin transaksi pertama pada pesanan ${invoiceNumber}`,
+                    },
+                  },
+                },
+              });
+            }
+          }
+
+          return await tx.order.create({
+            data: {
+              invoiceNumber,
+              userId: customer ? customer.id : null,
+              customerName: cleanName,
+              customerEmail: cleanEmail || "",
+              customerPhone: cleanPhone,
+              customerAddress: cleanAddress,
+              paymentMethod: cleanPaymentMethod,
+              paymentChannel: cleanPaymentChannel,
+              paymentStatus: "PENDING",
+              orderStatus: "PENDING",
+              totalAmount: finalTotalAmount,
+              discountAmount,
+              pointsEarned,
+              pointsRedeemed,
+              notes: cleanNotes || null,
+              items: {
+                create: orderItemsData,
+              },
             },
-            { status: 400 }
-          );
-        }
-
-        // Deduct product stock
-        await prisma.product.update({
-          where: { id: product.id },
-          data: { stock: { decrement: quantity } },
+            include: {
+              items: {
+                include: {
+                  product: true,
+                  variant: true,
+                },
+              },
+            },
+          });
         });
+
+        return { status: 201, body: order };
+      } catch (err) {
+        if (err instanceof OrderValidationError) {
+          return { status: err.status, body: { error: err.message } };
+        }
+        throw err;
       }
-
-      const subtotal = unitPrice * quantity;
-      totalAmount += subtotal;
-
-      orderItemsData.push({
-        productId: product.id,
-        variantId,
-        selectedSize,
-        quantity,
-        price: unitPrice,
-        subtotal,
-      });
-    }
-
-    // Process Loyalty Points & Discounts
-    let discountAmount = 0;
-    let pointsRedeemed = 0;
-    const cleanPhoneDigits = cleanPhone.replace(/[^0-9]/g, "");
-
-    const loyaltyMember = await prisma.customerLoyalty.findFirst({
-      where: {
-        OR: [{ phone: cleanPhoneDigits }, { phone: cleanPhone }],
-      },
     });
 
-    const parsedRedeemPoints = sanitizeNumber(redeemPoints, 0, 1000000, 0);
-
-    if (parsedRedeemPoints > 0 && loyaltyMember && loyaltyMember.points > 0) {
-      // 1 poin = Rp 100 potongan harga, maksimal 50% dari total belanja
-      const maxAllowedDiscount = Math.floor(totalAmount * 0.5);
-      const requestedDiscount = Math.min(parsedRedeemPoints * 100, loyaltyMember.points * 100);
-      discountAmount = Math.min(requestedDiscount, maxAllowedDiscount);
-      pointsRedeemed = Math.floor(discountAmount / 100);
-
-      // Potong poin dari akun loyalty
-      if (pointsRedeemed > 0) {
-        await prisma.customerLoyalty.update({
-          where: { id: loyaltyMember.id },
-          data: {
-            points: { decrement: pointsRedeemed },
-            history: {
-              create: {
-                points: -pointsRedeemed,
-                type: "REDEEM",
-                description: `Tukar ${pointsRedeemed} poin diskon pada pesanan ${invoiceNumber}`,
-              },
-            },
-          },
-        });
-      }
-    }
-
-    const finalTotalAmount = Math.max(0, totalAmount - discountAmount);
-    // Poin yang didapatkan: 1 poin tiap Rp 1.000 belanja
-    const pointsEarned = Math.floor(finalTotalAmount / 1000);
-
-    // Update / create member loyalty untuk poin yang diperoleh
-    if (pointsEarned > 0) {
-      if (loyaltyMember) {
-        const newTotalSpent = Number(loyaltyMember.totalSpent) + finalTotalAmount;
-        let newTier = loyaltyMember.tier;
-        if (newTotalSpent >= 1500000) newTier = "PLATINUM";
-        else if (newTotalSpent >= 500000) newTier = "GOLD";
-
-        await prisma.customerLoyalty.update({
-          where: { id: loyaltyMember.id },
-          data: {
-            points: { increment: pointsEarned },
-            totalSpent: newTotalSpent,
-            tier: newTier,
-            name: cleanName,
-            history: {
-              create: {
-                points: pointsEarned,
-                type: "EARN",
-                description: `Poin dari transaksi pesanan ${invoiceNumber}`,
-              },
-            },
-          },
-        });
-      } else {
-        await prisma.customerLoyalty.create({
-          data: {
-            phone: cleanPhoneDigits,
-            name: cleanName,
-            email: cleanEmail,
-            points: pointsEarned,
-            tier: "SILVER",
-            totalSpent: finalTotalAmount,
-            history: {
-              create: {
-                points: pointsEarned,
-                type: "EARN",
-                description: `Poin transaksi pertama pada pesanan ${invoiceNumber}`,
-              },
-            },
-          },
-        });
-      }
-    }
-
-    const order = await prisma.order.create({
-      data: {
-        invoiceNumber,
-        userId: customer ? customer.id : null,
-        customerName: cleanName,
-        customerEmail: cleanEmail || "",
-        customerPhone: cleanPhone,
-        customerAddress: cleanAddress,
-        paymentMethod: cleanPaymentMethod,
-        paymentChannel: cleanPaymentChannel,
-        paymentStatus: "PENDING",
-        orderStatus: "PENDING",
-        totalAmount: finalTotalAmount,
-        discountAmount,
-        pointsEarned,
-        pointsRedeemed,
-        notes: cleanNotes || null,
-        items: {
-          create: orderItemsData,
-        },
-      },
-      include: {
-        items: {
-          include: {
-            product: true,
-            variant: true,
-          },
-        },
-      },
-    });
-
-    return NextResponse.json(order, { status: 201 });
+    return NextResponse.json(result.body, { status: result.status });
   } catch (error) {
     console.error("Error creating order:", error);
     return NextResponse.json(

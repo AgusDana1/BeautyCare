@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useEffect, useSyncExternalStore } from "react";
+import { useState, useMemo, useEffect, useSyncExternalStore, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -82,6 +82,18 @@ export default function ArticleDetailClient({
   const [notes, setNotes] = useState("");
   const [orderSubmitting, setOrderSubmitting] = useState(false);
   const [orderError, setOrderError] = useState("");
+  const orderSubmittingRef = useRef(false);
+  const checkoutIdempotencyKeyRef = useRef<string | null>(null);
+
+  const getCheckoutIdempotencyKey = () => {
+    if (!checkoutIdempotencyKeyRef.current) {
+      checkoutIdempotencyKeyRef.current =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `ord-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    return checkoutIdempotencyKeyRef.current;
+  };
 
   useEffect(() => {
     let isMounted = true;
@@ -220,14 +232,19 @@ export default function ArticleDetailClient({
 
   const handleCartSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (cart.length === 0) return;
+    if (cart.length === 0 || orderSubmittingRef.current) return;
+    orderSubmittingRef.current = true;
     setOrderSubmitting(true);
     setOrderError("");
+    const idempotencyKey = getCheckoutIdempotencyKey();
 
     try {
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           customerName,
           customerPhone,
@@ -236,6 +253,7 @@ export default function ArticleDetailClient({
           paymentMethod,
           paymentChannel: paymentMethod === "QRIS" ? "QRIS All Payment" : paymentMethod,
           notes: notes || null,
+          idempotencyKey,
           items: cart.map((c) => ({
             productId: c.productId,
             variantId: c.variantId,
@@ -251,28 +269,35 @@ export default function ArticleDetailClient({
         throw new Error(data.error || "Gagal membuat pesanan.");
       }
 
+      checkoutIdempotencyKeyRef.current = null;
       saveStoredCart([]);
       setIsCartOpen(false);
       router.push(`/order/${data.invoiceNumber}`);
     } catch (err: unknown) {
       setOrderError(err instanceof Error ? err.message : "Terjadi kesalahan sistem.");
     } finally {
+      orderSubmittingRef.current = false;
       setOrderSubmitting(false);
     }
   };
 
   const handleSingleOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProduct) return;
+    if (!selectedProduct || orderSubmittingRef.current) return;
+    orderSubmittingRef.current = true;
     setOrderSubmitting(true);
     setOrderError("");
+    const idempotencyKey = getCheckoutIdempotencyKey();
 
     try {
       const currentPrice = selectedVariant ? selectedVariant.price : selectedProduct.price;
 
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           customerName,
           customerPhone,
@@ -281,6 +306,7 @@ export default function ArticleDetailClient({
           paymentMethod,
           paymentChannel: paymentMethod === "QRIS" ? "QRIS All Payment" : paymentMethod,
           notes: notes || null,
+          idempotencyKey,
           items: [
             {
               productId: selectedProduct.id,
@@ -298,11 +324,13 @@ export default function ArticleDetailClient({
         throw new Error(data.error || "Gagal membuat pesanan.");
       }
 
+      checkoutIdempotencyKeyRef.current = null;
       setSelectedProduct(null);
       router.push(`/order/${data.invoiceNumber}`);
     } catch (err: unknown) {
       setOrderError(err instanceof Error ? err.message : "Terjadi kesalahan sistem.");
     } finally {
+      orderSubmittingRef.current = false;
       setOrderSubmitting(false);
     }
   };

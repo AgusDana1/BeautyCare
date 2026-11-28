@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useSyncExternalStore, useEffect } from "react";
+import { useState, useMemo, useSyncExternalStore, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -127,6 +127,18 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
   const [notes, setNotes] = useState("");
   const [orderSubmitting, setOrderSubmitting] = useState(false);
   const [orderError, setOrderError] = useState("");
+  const orderSubmittingRef = useRef(false);
+  const checkoutIdempotencyKeyRef = useRef<string | null>(null);
+
+  const getCheckoutIdempotencyKey = () => {
+    if (!checkoutIdempotencyKeyRef.current) {
+      checkoutIdempotencyKeyRef.current =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `ord-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    return checkoutIdempotencyKeyRef.current;
+  };
 
   const fetchCustomerSession = async () => {
     try {
@@ -413,14 +425,19 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
     redeemPoints: number = 0
   ) => {
     e.preventDefault();
-    if (cart.length === 0) return;
+    if (cart.length === 0 || orderSubmittingRef.current) return;
+    orderSubmittingRef.current = true;
     setOrderSubmitting(true);
     setOrderError("");
+    const idempotencyKey = getCheckoutIdempotencyKey();
 
     try {
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           customerName,
           customerPhone,
@@ -430,6 +447,7 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
           paymentChannel: paymentMethod === "QRIS" ? "QRIS All Payment" : paymentMethod,
           notes: notes || null,
           redeemPoints,
+          idempotencyKey,
           items: cart.map((c) => ({
             productId: c.productId,
             variantId: c.variantId,
@@ -445,12 +463,14 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
         throw new Error(data.error || "Gagal membuat pesanan.");
       }
 
+      checkoutIdempotencyKeyRef.current = null;
       saveStoredCart([]);
       setIsCartOpen(false);
       router.push(`/order/${data.invoiceNumber}`);
     } catch (err: unknown) {
       setOrderError(err instanceof Error ? err.message : "Terjadi kesalahan sistem.");
     } finally {
+      orderSubmittingRef.current = false;
       setOrderSubmitting(false);
     }
   };
@@ -460,14 +480,19 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
     redeemPoints: number = 0
   ) => {
     e.preventDefault();
-    if (!orderModalProduct) return;
+    if (!orderModalProduct || orderSubmittingRef.current) return;
+    orderSubmittingRef.current = true;
     setOrderSubmitting(true);
     setOrderError("");
+    const idempotencyKey = getCheckoutIdempotencyKey();
 
     try {
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify({
           customerName,
           customerPhone,
@@ -477,6 +502,7 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
           paymentChannel: paymentMethod === "QRIS" ? "QRIS All Payment" : paymentMethod,
           notes: notes || null,
           redeemPoints,
+          idempotencyKey,
           items: [
             {
               productId: orderModalProduct.id,
@@ -494,11 +520,13 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
         throw new Error(data.error || "Gagal membuat pesanan.");
       }
 
+      checkoutIdempotencyKeyRef.current = null;
       setOrderModalProduct(null);
       router.push(`/order/${data.invoiceNumber}`);
     } catch (err: unknown) {
       setOrderError(err instanceof Error ? err.message : "Terjadi kesalahan sistem.");
     } finally {
+      orderSubmittingRef.current = false;
       setOrderSubmitting(false);
     }
   };

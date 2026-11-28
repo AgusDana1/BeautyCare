@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useEffect, useCallback, useSyncExternalStore } from "react";
+import { useState, useMemo, useEffect, useCallback, useSyncExternalStore, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { CheckCircle2, Search } from "lucide-react";
 
@@ -207,6 +207,18 @@ export default function StorefrontClient({
   const [notes, setNotes] = useState("");
   const [orderSubmitting, setOrderSubmitting] = useState(false);
   const [orderError, setOrderError] = useState("");
+  const orderSubmittingRef = useRef(false);
+  const checkoutIdempotencyKeyRef = useRef<string | null>(null);
+
+  const getCheckoutIdempotencyKey = () => {
+    if (!checkoutIdempotencyKeyRef.current) {
+      checkoutIdempotencyKeyRef.current =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `ord-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    return checkoutIdempotencyKeyRef.current;
+  };
 
   useEffect(() => {
     let isMounted = true;
@@ -443,10 +455,12 @@ export default function StorefrontClient({
     redeemPoints: number = 0
   ) => {
     e.preventDefault();
-    if (!selectedProduct) return;
+    if (!selectedProduct || orderSubmittingRef.current) return;
 
+    orderSubmittingRef.current = true;
     setOrderSubmitting(true);
     setOrderError("");
+    const idempotencyKey = getCheckoutIdempotencyKey();
 
     try {
       const activePrice = selectedVariant ? selectedVariant.price : selectedProduct.price;
@@ -460,6 +474,7 @@ export default function StorefrontClient({
         paymentChannel: paymentMethod === "QRIS" ? "QRIS All Payment" : paymentMethod,
         notes,
         redeemPoints,
+        idempotencyKey,
         items: [
           {
             productId: selectedProduct.id,
@@ -473,7 +488,10 @@ export default function StorefrontClient({
 
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify(payload),
       });
 
@@ -483,6 +501,7 @@ export default function StorefrontClient({
         throw new Error(data.error || "Failed to process order");
       }
 
+      checkoutIdempotencyKeyRef.current = null;
       router.push(`/order/${data.invoiceNumber}`);
     } catch (err: unknown) {
       if (err instanceof Error) {
@@ -491,6 +510,7 @@ export default function StorefrontClient({
         setOrderError("Terjadi kesalahan sistem.");
       }
     } finally {
+      orderSubmittingRef.current = false;
       setOrderSubmitting(false);
     }
   };
@@ -501,10 +521,12 @@ export default function StorefrontClient({
     redeemPoints: number = 0
   ) => {
     e.preventDefault();
-    if (cart.length === 0) return;
+    if (cart.length === 0 || orderSubmittingRef.current) return;
 
+    orderSubmittingRef.current = true;
     setOrderSubmitting(true);
     setOrderError("");
+    const idempotencyKey = getCheckoutIdempotencyKey();
 
     try {
       const payload = {
@@ -516,6 +538,7 @@ export default function StorefrontClient({
         paymentChannel: paymentMethod === "QRIS" ? "QRIS All Payment" : paymentMethod,
         notes,
         redeemPoints,
+        idempotencyKey,
         items: cart.map((c) => ({
           productId: c.productId,
           variantId: c.variantId,
@@ -527,7 +550,10 @@ export default function StorefrontClient({
 
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
         body: JSON.stringify(payload),
       });
 
@@ -538,6 +564,7 @@ export default function StorefrontClient({
       }
       
       // Clear cart
+      checkoutIdempotencyKeyRef.current = null;
       updateCart([]);
       setIsCartOpen(false);
       router.push(`/order/${data.invoiceNumber}`);
@@ -548,6 +575,7 @@ export default function StorefrontClient({
         setOrderError("Terjadi kesalahan sistem.");
       }
     } finally {
+      orderSubmittingRef.current = false;
       setOrderSubmitting(false);
     }
   };
