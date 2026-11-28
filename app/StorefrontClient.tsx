@@ -23,6 +23,7 @@ import BrandStory from "./components/BrandStory";
 import RoutineGuide from "./components/RoutineGuide";
 import CatalogFilters from "./components/CatalogFilters";
 import ProductCard from "./components/ProductCard";
+import Pagination from "./components/Pagination";
 import CustomerReviewsSection from "./components/CustomerReviewsSection";
 import LoyaltySection from "./components/LoyaltySection";
 import ArticlesSection from "./components/ArticlesSection";
@@ -31,6 +32,8 @@ import FaqSection from "./components/FaqSection";
 import Footer from "./components/Footer";
 import CartDrawer from "./components/CartDrawer";
 import OrderModal from "./components/OrderModal";
+import AuthRequiredModal from "./components/AuthRequiredModal";
+import CustomerAuthModal from "./components/CustomerAuthModal";
 
 interface Props {
   initialCategories: Category[];
@@ -62,6 +65,21 @@ const getCartSnapshot = () => {
 const getCartServerSnapshot = () => {
   return "[]";
 };
+
+const subscribeViewport = (callback: () => void) => {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener("resize", callback);
+  return () => window.removeEventListener("resize", callback);
+};
+
+const getItemsPerPageSnapshot = () => {
+  if (typeof window === "undefined") return 8;
+  if (window.innerWidth < 640) return 4;
+  if (window.innerWidth < 1280) return 6;
+  return 8;
+};
+
+const getItemsPerPageServerSnapshot = () => 8;
 
 export default function StorefrontClient({
   initialCategories,
@@ -119,6 +137,33 @@ export default function StorefrontClient({
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedSizeFilter, setSelectedSizeFilter] = useState<string>("ALL");
   const [sortBy, setSortBy] = useState<string>("recommended");
+  const [currentPage, setCurrentPage] = useState<number>(1);
+
+  const itemsPerPage = useSyncExternalStore(
+    subscribeViewport,
+    getItemsPerPageSnapshot,
+    getItemsPerPageServerSnapshot
+  );
+
+  const handleSelectCategory = useCallback((cat: string) => {
+    setSelectedCategory(cat);
+    setCurrentPage(1);
+  }, []);
+
+  const handleSearchChange = useCallback((query: string) => {
+    setSearchQuery(query);
+    setCurrentPage(1);
+  }, []);
+
+  const handleSelectSizeFilter = useCallback((size: string) => {
+    setSelectedSizeFilter(size);
+    setCurrentPage(1);
+  }, []);
+
+  const handleSortChange = useCallback((sort: string) => {
+    setSortBy(sort);
+    setCurrentPage(1);
+  }, []);
 
   // Cart State (Persisted in localStorage via useSyncExternalStore)
   const cartJson = useSyncExternalStore(
@@ -142,6 +187,16 @@ export default function StorefrontClient({
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<Variant | null>(null);
   const [quantity, setQuantity] = useState<number>(1);
+  const [isCustomerAuthenticated, setIsCustomerAuthenticated] = useState<boolean>(false);
+  const [isAuthRequiredOpen, setIsAuthRequiredOpen] = useState<boolean>(false);
+  const [isCustomerAuthOpen, setIsCustomerAuthOpen] = useState<boolean>(false);
+  const [customerAuthMode, setCustomerAuthMode] = useState<"login" | "register">("register");
+  const [pendingAction, setPendingAction] = useState<
+    | { type: "order"; product: Product }
+    | { type: "cart"; product: Product; variant: Variant | null; qty: number }
+    | { type: "open-cart" }
+    | null
+  >(null);
 
   // Customer Form State
   const [customerName, setCustomerName] = useState("");
@@ -152,6 +207,34 @@ export default function StorefrontClient({
   const [notes, setNotes] = useState("");
   const [orderSubmitting, setOrderSubmitting] = useState(false);
   const [orderError, setOrderError] = useState("");
+
+  useEffect(() => {
+    let isMounted = true;
+    const syncCustomerSession = async () => {
+      try {
+        const res = await fetch("/api/customer/me");
+        const data = await res.json();
+        if (!isMounted) return;
+        if (res.ok && data.authenticated && data.customer) {
+          setIsCustomerAuthenticated(true);
+          if (data.customer.name) setCustomerName((prev) => prev || data.customer.name);
+          if (data.customer.email) setCustomerEmail((prev) => prev || data.customer.email);
+          if (data.customer.phone) setCustomerPhone((prev) => prev || data.customer.phone);
+        } else {
+          setIsCustomerAuthenticated(false);
+        }
+      } catch {
+        if (isMounted) setIsCustomerAuthenticated(false);
+      }
+    };
+
+    void syncCustomerSession();
+    window.addEventListener("beautycare-customer-updated", syncCustomerSession);
+    return () => {
+      isMounted = false;
+      window.removeEventListener("beautycare-customer-updated", syncCustomerSession);
+    };
+  }, []);
 
   // Save cart helper
   const updateCart = (newCart: CartItem[]) => {
@@ -239,8 +322,24 @@ export default function StorefrontClient({
       });
   }, [initialProducts, selectedCategory, searchQuery, selectedSizeFilter, sortBy]);
 
+  const totalPages = Math.max(1, Math.ceil(filteredProducts.length / itemsPerPage));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+
+  const paginatedProducts = useMemo(() => {
+    const startIndex = (safeCurrentPage - 1) * itemsPerPage;
+    return filteredProducts.slice(startIndex, startIndex + itemsPerPage);
+  }, [filteredProducts, safeCurrentPage, itemsPerPage]);
+
+  const handlePageChange = useCallback((page: number) => {
+    setCurrentPage(page);
+    const catalogEl = document.getElementById("katalog");
+    if (catalogEl) {
+      catalogEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, []);
+
   // Add Item to Cart
-  const handleAddToCart = (product: Product, variant: Variant | null = null, qty = 1) => {
+  const addItemToCart = (product: Product, variant: Variant | null = null, qty = 1) => {
     const chosenVariant =
       variant || (product.hasVariants && product.variants.length > 0 ? product.variants[0] : null);
     const itemPrice = chosenVariant ? chosenVariant.price : product.price;
@@ -276,6 +375,24 @@ export default function StorefrontClient({
     );
   };
 
+  const handleAddToCart = (product: Product, variant: Variant | null = null, qty = 1) => {
+    if (!isCustomerAuthenticated) {
+      setPendingAction({ type: "cart", product, variant, qty });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    addItemToCart(product, variant, qty);
+  };
+
+  const handleOpenCart = () => {
+    if (!isCustomerAuthenticated) {
+      setPendingAction({ type: "open-cart" });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    setIsCartOpen(true);
+  };
+
   // Modify cart item quantity
   const handleUpdateCartQty = (index: number, newQty: number) => {
     if (newQty <= 0) {
@@ -294,7 +411,7 @@ export default function StorefrontClient({
   };
 
   // Open "Pesan Sekarang" Modal
-  const handleOpenOrderModal = (product: Product) => {
+  const openOrderModalForProduct = (product: Product) => {
     setSelectedProduct(product);
     setQuantity(1);
     setOrderError("");
@@ -303,6 +420,15 @@ export default function StorefrontClient({
     } else {
       setSelectedVariant(null);
     }
+  };
+
+  const handleOpenOrderModal = (product: Product) => {
+    if (!isCustomerAuthenticated) {
+      setPendingAction({ type: "order", product });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    openOrderModalForProduct(product);
   };
 
   // Close Modal
@@ -441,7 +567,7 @@ export default function StorefrontClient({
       )}
 
       {/* 1 & 2. Announcement Bar & Minimalist Navbar */}
-      <Navbar totalCartItems={totalCartItems} onOpenCart={() => setIsCartOpen(true)} />
+      <Navbar totalCartItems={totalCartItems} onOpenCart={handleOpenCart} />
 
       {/* 3. Editorial Hero Section */}
       <HeroSlider
@@ -452,14 +578,14 @@ export default function StorefrontClient({
         onNext={nextSlide}
         onPrev={prevSlide}
         onPauseToggle={setIsSliderPaused}
-        onSelectCategory={setSelectedCategory}
+        onSelectCategory={handleSelectCategory}
       />
 
       {/* 4. Shop by Category */}
       <ShopByCategory
         categories={initialCategories}
         selectedCategory={selectedCategory}
-        onSelectCategory={setSelectedCategory}
+        onSelectCategory={handleSelectCategory}
       />
 
       {/* 5. Best-Selling Products */}
@@ -472,7 +598,7 @@ export default function StorefrontClient({
       {/* 6. Skin Concern Finder */}
       <SkinConcernFinder
         products={initialProducts}
-        onSelectCategory={setSelectedCategory}
+        onSelectCategory={handleSelectCategory}
         onOpenOrderModal={handleOpenOrderModal}
       />
 
@@ -495,14 +621,14 @@ export default function StorefrontClient({
           <CatalogFilters
             categories={initialCategories}
             selectedCategory={selectedCategory}
-            onSelectCategory={setSelectedCategory}
+            onSelectCategory={handleSelectCategory}
             searchQuery={searchQuery}
-            onSearchChange={setSearchQuery}
+            onSearchChange={handleSearchChange}
             allSizes={allSizes}
             selectedSizeFilter={selectedSizeFilter}
-            onSelectSizeFilter={setSelectedSizeFilter}
+            onSelectSizeFilter={handleSelectSizeFilter}
             sortBy={sortBy}
-            onSortChange={setSortBy}
+            onSortChange={handleSortChange}
             totalResults={filteredProducts.length}
           />
 
@@ -518,9 +644,9 @@ export default function StorefrontClient({
               </p>
               <button
                 onClick={() => {
-                  setSelectedCategory("ALL");
-                  setSearchQuery("");
-                  setSelectedSizeFilter("ALL");
+                  handleSelectCategory("ALL");
+                  handleSearchChange("");
+                  handleSelectSizeFilter("ALL");
                 }}
                 className="mt-2 text-xs font-medium text-[#87947B] hover:text-[#292925] underline cursor-pointer"
               >
@@ -528,15 +654,25 @@ export default function StorefrontClient({
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
-              {filteredProducts.map((product) => (
-                <ProductCard
-                  key={product.id}
-                  product={product}
-                  onAddToCart={handleAddToCart}
-                  onOpenOrderModal={handleOpenOrderModal}
-                />
-              ))}
+            <div className="space-y-8">
+              <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
+                {paginatedProducts.map((product) => (
+                  <ProductCard
+                    key={product.id}
+                    product={product}
+                    onAddToCart={handleAddToCart}
+                    onOpenOrderModal={handleOpenOrderModal}
+                  />
+                ))}
+              </div>
+
+              <Pagination
+                currentPage={safeCurrentPage}
+                totalPages={totalPages}
+                totalItems={filteredProducts.length}
+                itemsPerPage={itemsPerPage}
+                onPageChange={handlePageChange}
+              />
             </div>
           )}
         </div>
@@ -562,7 +698,7 @@ export default function StorefrontClient({
       <FaqSection />
 
       {/* 12. Professional Footer */}
-      <Footer categories={initialCategories} onSelectCategory={setSelectedCategory} />
+      <Footer categories={initialCategories} onSelectCategory={handleSelectCategory} />
 
       {/* Cart Drawer */}
       <CartDrawer
@@ -615,6 +751,40 @@ export default function StorefrontClient({
           if (selectedProduct) {
             handleAddToCart(selectedProduct, selectedVariant, quantity);
             handleCloseOrderModal();
+          }
+        }}
+      />
+
+      {/* Auth Required Popup ("Anda Belum Memiliki Akun") */}
+      <AuthRequiredModal
+        isOpen={isAuthRequiredOpen}
+        onClose={() => setIsAuthRequiredOpen(false)}
+        onOpenAuth={(mode) => {
+          setCustomerAuthMode(mode);
+          setIsCustomerAuthOpen(true);
+        }}
+      />
+
+      {/* Customer Login / Register Modal */}
+      <CustomerAuthModal
+        isOpen={isCustomerAuthOpen}
+        onClose={() => {
+          setIsCustomerAuthOpen(false);
+          setPendingAction(null);
+        }}
+        initialMode={customerAuthMode}
+        onSuccess={() => {
+          setIsCustomerAuthenticated(true);
+          if (pendingAction) {
+            const action = pendingAction;
+            setPendingAction(null);
+            if (action.type === "order") {
+              openOrderModalForProduct(action.product);
+            } else if (action.type === "cart") {
+              addItemToCart(action.product, action.variant, action.qty);
+            } else if (action.type === "open-cart") {
+              setIsCartOpen(true);
+            }
           }
         }}
       />

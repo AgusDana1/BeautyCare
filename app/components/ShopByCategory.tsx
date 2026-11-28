@@ -19,7 +19,7 @@ const CATEGORY_IMAGES: Record<string, string> = {
   "hair-care":
     "https://images.unsplash.com/photo-1527799820374-dcf8d9d4a388?w=800&auto=format&fit=crop&q=80",
   "beauty-tools":
-    "https://images.unsplash.com/photo-1512290900672-1f41b37b4274?w=800&auto=format&fit=crop&q=80",
+    "https://images.unsplash.com/photo-1617897903246-719242758050?w=800&auto=format&fit=crop&q=80",
 };
 
 const CATEGORY_TAGLINES: Record<string, string> = {

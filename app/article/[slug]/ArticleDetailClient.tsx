@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useSyncExternalStore } from "react";
+import { useState, useMemo, useEffect, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -23,6 +23,8 @@ import Footer from "@/app/components/Footer";
 import ProductCard from "@/app/components/ProductCard";
 import CartDrawer from "@/app/components/CartDrawer";
 import OrderModal from "@/app/components/OrderModal";
+import AuthRequiredModal from "@/app/components/AuthRequiredModal";
+import CustomerAuthModal from "@/app/components/CustomerAuthModal";
 
 interface Props {
   article: Article;
@@ -60,6 +62,16 @@ export default function ArticleDetailClient({
   const [quantity, setQuantity] = useState<number>(1);
   const [copiedLink, setCopiedLink] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [isCustomerAuthenticated, setIsCustomerAuthenticated] = useState(false);
+  const [isAuthRequiredOpen, setIsAuthRequiredOpen] = useState(false);
+  const [isCustomerAuthOpen, setIsCustomerAuthOpen] = useState(false);
+  const [customerAuthMode, setCustomerAuthMode] = useState<"login" | "register">("register");
+  const [pendingAction, setPendingAction] = useState<
+    | { type: "order"; product: Product }
+    | { type: "cart"; product: Product; variant: Variant | null; qty: number }
+    | { type: "open-cart" }
+    | null
+  >(null);
 
   // Customer Form State
   const [customerName, setCustomerName] = useState("");
@@ -71,12 +83,40 @@ export default function ArticleDetailClient({
   const [orderSubmitting, setOrderSubmitting] = useState(false);
   const [orderError, setOrderError] = useState("");
 
+  useEffect(() => {
+    let isMounted = true;
+    const syncCustomerSession = async () => {
+      try {
+        const res = await fetch("/api/customer/me");
+        const data = await res.json();
+        if (!isMounted) return;
+        if (res.ok && data.authenticated && data.customer) {
+          setIsCustomerAuthenticated(true);
+          if (data.customer.name) setCustomerName((prev) => prev || data.customer.name);
+          if (data.customer.email) setCustomerEmail((prev) => prev || data.customer.email);
+          if (data.customer.phone) setCustomerPhone((prev) => prev || data.customer.phone);
+        } else {
+          setIsCustomerAuthenticated(false);
+        }
+      } catch {
+        if (isMounted) setIsCustomerAuthenticated(false);
+      }
+    };
+
+    void syncCustomerSession();
+    window.addEventListener("beautycare-customer-updated", syncCustomerSession);
+    return () => {
+      isMounted = false;
+      window.removeEventListener("beautycare-customer-updated", syncCustomerSession);
+    };
+  }, []);
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  const handleAddToCart = (
+  const addItemToCart = (
     prod: Product,
     variant: Variant | null = null,
     qty: number = 1
@@ -114,10 +154,41 @@ export default function ArticleDetailClient({
     showToast(`✓ Berhasil menambahkan ${prod.name} ke kantong!`);
   };
 
-  const handleOpenOrderModal = (prod: Product) => {
+  const handleAddToCart = (
+    prod: Product,
+    variant: Variant | null = null,
+    qty: number = 1
+  ) => {
+    if (!isCustomerAuthenticated) {
+      setPendingAction({ type: "cart", product: prod, variant, qty });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    addItemToCart(prod, variant, qty);
+  };
+
+  const handleOpenCart = () => {
+    if (!isCustomerAuthenticated) {
+      setPendingAction({ type: "open-cart" });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    setIsCartOpen(true);
+  };
+
+  const openOrderModalForProduct = (prod: Product) => {
     setSelectedProduct(prod);
     setSelectedVariant(prod.variants.length > 0 ? prod.variants[0] : null);
     setQuantity(1);
+  };
+
+  const handleOpenOrderModal = (prod: Product) => {
+    if (!isCustomerAuthenticated) {
+      setPendingAction({ type: "order", product: prod });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    openOrderModalForProduct(prod);
   };
 
   const handleShare = () => {
@@ -240,7 +311,7 @@ export default function ArticleDetailClient({
     <div className="min-h-screen bg-[#FAF8F4] text-[#292925] font-sans antialiased selection:bg-[#87947B]/20">
       <Navbar
         totalCartItems={totalCartItems}
-        onOpenCart={() => setIsCartOpen(true)}
+        onOpenCart={handleOpenCart}
       />
 
       {toastMessage && (
@@ -483,6 +554,38 @@ export default function ArticleDetailClient({
           }}
         />
       )}
+
+      <AuthRequiredModal
+        isOpen={isAuthRequiredOpen}
+        onClose={() => setIsAuthRequiredOpen(false)}
+        onOpenAuth={(mode) => {
+          setCustomerAuthMode(mode);
+          setIsCustomerAuthOpen(true);
+        }}
+      />
+
+      <CustomerAuthModal
+        isOpen={isCustomerAuthOpen}
+        onClose={() => {
+          setIsCustomerAuthOpen(false);
+          setPendingAction(null);
+        }}
+        initialMode={customerAuthMode}
+        onSuccess={() => {
+          setIsCustomerAuthenticated(true);
+          if (pendingAction) {
+            const action = pendingAction;
+            setPendingAction(null);
+            if (action.type === "order") {
+              openOrderModalForProduct(action.product);
+            } else if (action.type === "cart") {
+              addItemToCart(action.product, action.variant, action.qty);
+            } else if (action.type === "open-cart") {
+              setIsCartOpen(true);
+            }
+          }
+        }}
+      />
 
       <Footer />
     </div>

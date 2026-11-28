@@ -48,6 +48,7 @@ import ProductCard from "@/app/components/ProductCard";
 import CartDrawer from "@/app/components/CartDrawer";
 import OrderModal from "@/app/components/OrderModal";
 import CustomerAuthModal from "@/app/components/CustomerAuthModal";
+import AuthRequiredModal from "@/app/components/AuthRequiredModal";
 
 interface Props {
   product: Product;
@@ -93,6 +94,14 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
     purchasedProductIds: number[];
   } | null>(null);
   const [isCustomerAuthOpen, setIsCustomerAuthOpen] = useState(false);
+  const [customerAuthMode, setCustomerAuthMode] = useState<"login" | "register">("register");
+  const [isAuthRequiredOpen, setIsAuthRequiredOpen] = useState(false);
+  const [pendingAction, setPendingAction] = useState<
+    | { type: "order"; product: Product }
+    | { type: "cart"; product: Product; variant: Variant | null; qty: number }
+    | { type: "open-cart" }
+    | null
+  >(null);
   const [notPurchasedAlertOpen, setNotPurchasedAlertOpen] = useState(false);
 
   // Reviews state
@@ -301,7 +310,7 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
   }, [product]);
 
   // Cart Handlers
-  const handleAddToCart = (
+  const addItemToCart = (
     prod: Product,
     variant: Variant | null = null,
     qty = 1
@@ -344,6 +353,28 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
     );
   };
 
+  const handleAddToCart = (
+    prod: Product,
+    variant: Variant | null = null,
+    qty = 1
+  ) => {
+    if (!customer) {
+      setPendingAction({ type: "cart", product: prod, variant, qty });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    addItemToCart(prod, variant, qty);
+  };
+
+  const handleOpenCart = () => {
+    if (!customer) {
+      setPendingAction({ type: "open-cart" });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    setIsCartOpen(true);
+  };
+
   const handleUpdateCartQty = (index: number, newQty: number) => {
     if (newQty <= 0) {
       handleRemoveCartItem(index);
@@ -364,8 +395,17 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
   }, [cart]);
 
   // Direct checkout
+  const openOrderModalForProduct = (targetProduct: Product) => {
+    if (!customer) {
+      setPendingAction({ type: "order", product: targetProduct });
+      setIsAuthRequiredOpen(true);
+      return;
+    }
+    setOrderModalProduct(targetProduct);
+  };
+
   const handleDirectBuy = () => {
-    setOrderModalProduct(product);
+    openOrderModalForProduct(product);
   };
 
   const handleCartSubmitOrder = async (
@@ -468,7 +508,7 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
       {/* Navbar with reactive bag counter */}
       <Navbar
         totalCartItems={totalCartItems}
-        onOpenCart={() => setIsCartOpen(true)}
+        onOpenCart={handleOpenCart}
       />
 
       {/* Toast Alert */}
@@ -1111,7 +1151,7 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
                   key={prod.id}
                   product={prod}
                   onAddToCart={handleAddToCart}
-                  onOpenOrderModal={handleDirectBuy}
+                  onOpenOrderModal={openOrderModalForProduct}
                 />
               ))}
             </div>
@@ -1246,12 +1286,37 @@ export default function ProductDetailClient({ product, relatedProducts }: Props)
         />
       )}
 
+      {/* MODAL: AUTH REQUIRED ("Anda Belum Memiliki Akun") */}
+      <AuthRequiredModal
+        isOpen={isAuthRequiredOpen}
+        onClose={() => setIsAuthRequiredOpen(false)}
+        onOpenAuth={(mode) => {
+          setCustomerAuthMode(mode);
+          setIsCustomerAuthOpen(true);
+        }}
+      />
+
       {/* MODAL: CUSTOMER AUTH */}
       <CustomerAuthModal
         isOpen={isCustomerAuthOpen}
-        onClose={() => setIsCustomerAuthOpen(false)}
+        onClose={() => {
+          setIsCustomerAuthOpen(false);
+          setPendingAction(null);
+        }}
+        initialMode={customerAuthMode}
         onSuccess={() => {
           fetchCustomerSession();
+          if (pendingAction) {
+            const action = pendingAction;
+            setPendingAction(null);
+            if (action.type === "order") {
+              setOrderModalProduct(action.product);
+            } else if (action.type === "cart") {
+              addItemToCart(action.product, action.variant, action.qty);
+            } else if (action.type === "open-cart") {
+              setIsCartOpen(true);
+            }
+          }
         }}
       />
 
